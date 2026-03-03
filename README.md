@@ -145,3 +145,4 @@ Built with support from the Cyfrin team and the blockchain education community. 
 ## Support
 
 For course-related questions, visit [Cyfrin Updraft](https://updraft.cyfrin.io/). For application issues, please open an issue on GitHub.
+
