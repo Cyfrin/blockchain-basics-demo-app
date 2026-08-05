@@ -1,74 +1,27 @@
 import { useState, useEffect } from 'react';
-import { keccak256, toUtf8Bytes } from 'ethers';
+import {
+  hashInput,
+  computeBlockHash,
+  getActiveValidators as activeValidators,
+  getTotalActiveStake,
+  selectValidatorForSlot as selectProposerForSlot,
+  tallyVotes,
+  hasSupermajority,
+} from './consensus';
 import HashTab from './HashTab';
 import BlockHashingTab from './BlockHashingTab';
 import BlockchainTab from './BlockchainTab';
 import ValidatorsTab from './ValidatorsTab';
 import BlockSigningTab from './BlockSigningTab';
 import { ToastProvider, useToast } from './components/Toast';
-
-// Type definitions
-interface Transaction {
-  id: number;
-  from: string;
-  to: string;
-  amount: string;
-  fee: string;
-}
-
-export interface Validator {
-  id: string;
-  address: string;
-  name: string;
-  stake: number;
-  isActive: boolean;
-  isMalicious: boolean;
-  slashingRisk: number;
-  rewards: number;
-  uptime: number;
-}
-
-interface Block {
-  block: number;
-  data: string;
-  prevHash: string;
-  hash: string;
-  signedHash: string;
-  validator: string;
-  attestations: number;
-  finalized: boolean;
-  isValid: boolean | 'unsigned';
-  attested?: boolean;
-  isMalicious?: boolean;
-  transactions?: Transaction[];
-  consensusPercentage?: number;
-}
-
-interface Proposal {
-  blockNumber: number;
-  proposer: string;
-  transactions: Transaction[];
-  data: string;
-  prevHash: string;
-  hash: string;
-  attestations: Vote[];
-  timestamp: number;
-  block?: number;
-  validator?: string;
-  votes?: Record<string, 'approve' | 'reject' | null>;
-  status?: 'pending' | 'approved' | 'rejected';
-}
-
-interface Vote {
-  validatorName: string;
-  stake: number;
-  isMalicious: boolean;
-  voteType: 'approve' | 'reject';
-}
-
-interface DecentralizedBlockchain {
-  [key: string]: Block[];
-}
+import type {
+  Transaction,
+  Validator,
+  Block,
+  Proposal,
+  Vote,
+  DecentralizedBlockchain,
+} from './types';
 
 const EthereumPoSDemo = () => {
   const [currentTab, setCurrentTab] = useState<string>('hash');
@@ -188,6 +141,9 @@ const EthereumPoSDemo = () => {
     };
     
     initializeBlockchain();
+    // Runs once on mount to seed the demo blockchain. Re-running on validator/helper
+    // changes would reset the user's progress, so the empty dependency list is intentional.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   
   
@@ -200,53 +156,24 @@ const EthereumPoSDemo = () => {
     }
   };
   
-  // Utility function to calculate Keccak-256 hash (Ethereum standard)
-  const calculateHash = async (input: string) => {
-    // Check if input looks like hex data (starts with 0x and contains only hex chars)
-    const isHexData = /^0x[0-9a-fA-F]+$/.test(input);
-    
-    if (isHexData) {
-      // For hex data, hash the actual bytes (like public keys, addresses, etc.)
-      return keccak256(input);
-    } else {
-      // For regular text, hash the UTF-8 bytes
-      return keccak256(toUtf8Bytes(input));
-    }
-  };
-  
-  // Utility function to calculate block hash (PoS style)
-  const calculateBlockHash = async (block: number, data: string, prevHash: string, validator: string) => {
-    const input = `${block}${data}${prevHash}${validator}`;
-    return await calculateHash(input);
-  };
+  // Consensus math lives in ./consensus (pure + unit-tested). These thin
+  // wrappers bind it to the component's current `validators` state and preserve
+  // the async hash signature the tab components expect.
+  const calculateHash = async (input: string) => hashInput(input);
 
-  // Helper to get active validators
-  const getActiveValidators = () => validators.filter(v => v.isActive);
+  const calculateBlockHash = async (
+    block: number,
+    data: string,
+    prevHash: string,
+    validator: string
+  ) => computeBlockHash(block, data, prevHash, validator);
 
-  // Helper to calculate total stake
-  const getTotalStake = () => getActiveValidators().reduce((sum, v) => sum + v.stake, 0);
+  const getActiveValidators = () => activeValidators(validators);
 
-  // Select validator based on stake (simplified algorithm)
-  const selectValidatorForSlot = (slotNumber: number) => {
-    const activeValidators = getActiveValidators();
-    const totalStake = getTotalStake();
+  const getTotalStake = () => getTotalActiveStake(validators);
 
-    if (activeValidators.length === 0) return 'No Active Validator';
-
-    // Pseudo-random selection weighted by stake
-    const seed = slotNumber * 1337;
-    const random = (seed % 1000) / 1000;
-    let cumulativeStake = 0;
-
-    for (const validator of activeValidators) {
-      cumulativeStake += validator.stake / totalStake;
-      if (random < cumulativeStake) {
-        return `${validator.name} (${validator.address})`;
-      }
-    }
-
-    return `${activeValidators[0].name} (${activeValidators[0].address})`;
-  };
+  const selectValidatorForSlot = (slotNumber: number) =>
+    selectProposerForSlot(validators, slotNumber);
   
   
   // Update hash when data changes
@@ -452,11 +379,8 @@ const EthereumPoSDemo = () => {
     // Calculate vote results
     const activeValidators = getActiveValidators();
     const totalStake = getTotalStake();
-    const allVotes = Object.values(updatedVotes).filter((v): v is Vote => v !== null);
-    const yesVotes = allVotes.filter(v => v.voteType === 'approve');
-    const noVotes = allVotes.filter(v => v.voteType === 'reject');
-    const yesStake = yesVotes.reduce((sum, v) => sum + v.stake, 0);
-    const noStake = noVotes.reduce((sum, v) => sum + v.stake, 0);
+    const { yesStake, noStake, yesVotes, noVotes } = tallyVotes(Object.values(updatedVotes));
+    const allVotes = [...yesVotes, ...noVotes];
 
     // Check if majority of YES votes are malicious
     const maliciousYesStake = yesVotes
@@ -474,8 +398,8 @@ const EthereumPoSDemo = () => {
 
     // Check if everyone has voted (use updatedVotes which includes the current vote)
     if (allVotes.length === activeValidators.length) {
-      const requiredStake = (totalStake * 2) / 3; // 2/3 of total stake
-      if (yesStake >= requiredStake) {
+      const requiredStake = (totalStake * 2) / 3; // for the rejection message below
+      if (hasSupermajority(yesStake, totalStake)) {
         // Attack detection will be shown in finalizeBlock instead
         setTimeout(() => finalizeBlock(pendingProposal, isMajorityMalicious, updatedVotes), 1000);
       } else {
@@ -579,16 +503,16 @@ const EthereumPoSDemo = () => {
   return (
     <div className="min-h-screen">
       <div className="container mx-auto px-4 py-8">
-        <h1 className="text-4xl font-bold text-center mb-2 text-gray-800 dark:text-white">
+        <h1 className="text-4xl font-bold text-center mb-2 text-zinc-800 dark:text-white">
           Ethereum Proof of Stake Demo
         </h1>
-        <p className="text-center text-gray-600 dark:text-slate-300 mb-8">
+        <p className="text-center text-zinc-600 dark:text-slate-300 mb-8">
           Interactive demonstration of Ethereum's PoS consensus mechanism
         </p>
         
         {/* Navigation Tabs */}
         <div className="flex justify-center mb-8">
-          <nav className="flex flex-wrap justify-center space-x-1 bg-white dark:bg-slate-800 rounded-lg p-1 shadow-md border border-gray-200 dark:border-slate-700">
+          <nav className="flex flex-wrap justify-center space-x-1 bg-white dark:bg-slate-800 rounded-lg p-1 shadow-md border border-zinc-200 dark:border-slate-700">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
@@ -596,7 +520,7 @@ const EthereumPoSDemo = () => {
                 className={`px-4 py-3 rounded-md font-medium transition-all text-sm ${
                   currentTab === tab.id
                     ? 'bg-blue-500 text-white shadow-md'
-                    : 'text-gray-600 dark:text-slate-300 hover:text-gray-800 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-slate-700'
+                    : 'text-zinc-600 dark:text-slate-300 hover:text-zinc-800 dark:hover:text-white hover:bg-zinc-50 dark:hover:bg-slate-700'
                 }`}
               >
                 {tab.label}
